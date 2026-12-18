@@ -553,15 +553,20 @@ def find_header_index(headers_lower, candidate_list):
 def extract_band_from_cell_or_row(cell_str, band_col_val=None):
     c = str(cell_str or '').upper()
     b = str(band_col_val or '').upper()
-    if '5G26' in c or 'NR26' in c or '2600' in b or '5G26' in b or 'NR26' in b:
-        return '5G26'
-    if '5G21' in c or 'NR21' in c or '2100' in b or '5G21' in b or 'NR21' in b:
-        return '5G21'
-    if (
-        '5G700' in c or '5G07' in c or '_5G7' in c or '5G7_' in c or 'NR700' in c or 'N28' in c
-        or '700' in b or '5G7' in b or 'NR700' in b or 'N28' in b
-    ):
+    # Prioritaskan deteksi dari Cellname terlebih dahulu (misal mengandung '5G7' untuk NR700)
+    if '5G7' in c or '5G07' in c or 'NR700' in c or 'N28' in c:
         return '5G700'
+    if '5G26' in c or 'NR26' in c:
+        return '5G26'
+    if '5G21' in c or 'NR21' in c:
+        return '5G21'
+    # Fallback ke kolom Band
+    if '700' in b or '5G7' in b or 'NR700' in b or 'N28' in b:
+        return '5G700'
+    if '2600' in b or '5G26' in b or 'NR26' in b:
+        return '5G26'
+    if '2100' in b or '5G21' in b or 'NR21' in b:
+        return '5G21'
     return 'OTHER'
 
 def add_cf_text(ws, col_letter, r1, r2, search_text, fill_color='FFFF00'):
@@ -854,9 +859,9 @@ def generate_smart_rca(raw, raw_ta, wcl_dates, post_dates, isd_matcher, cells_so
 
         ta_b = calc_period_ta(raw_ta[site][sector][target_band], wcl_dates)
         ta_a = calc_period_ta(raw_ta[site][sector][target_band], post_dates)
-        if ta_a is None and target_band != '5G21':
+        if ta_a is None and band_filter in ('nr26_baseline_nr21', 'nr700_baseline_nr21') and target_band != '5G21':
             ta_a = calc_period_ta(raw_ta[site][sector]['5G21'], post_dates)
-        if ta_b is None and target_band != '5G21':
+        if ta_b is None and band_filter in ('nr26_baseline_nr21', 'nr700_baseline_nr21') and target_band != '5G21':
             ta_b = calc_period_ta(raw_ta[site][sector]['5G21'], wcl_dates)
 
         thp_b = get_avg_kpi(site, sector, wcl_dates, 'DL USER THP', target_band)
@@ -1420,6 +1425,7 @@ class WCLProcessor:
         date_set = set()
         site_set = set()
         band_set = set()
+        dates_by_band = defaultdict(set)
 
         for src in self.kpi_sources:
             try:
@@ -1443,10 +1449,9 @@ class WCLProcessor:
                     cl_val = str(row[i_cluster]).strip() if (i_cluster is not None and row[i_cluster]) else ""
                     if cl_val and cl_val.upper() not in ['CLUSTER', 'CLUSTER_NAME', 'NONE', 'NAN']:
                         cluster_set.add(cl_val)
-                    if i_date is not None and row[i_date]:
-                        p_date = parse_date_val(row[i_date])
-                        if p_date:
-                            date_set.add(p_date)
+                    p_date = parse_date_val(row[i_date]) if (i_date is not None and row[i_date]) else None
+                    if p_date:
+                        date_set.add(p_date)
                     if i_site is not None and row[i_site]:
                         st_val = str(row[i_site]).strip()
                         if st_val.upper() not in ['SITE_ID', 'SITE', 'SITENAME', 'NONE', 'NAN']:
@@ -1457,6 +1462,8 @@ class WCLProcessor:
                         det_b = extract_band_from_cell_or_row(c_val, b_val)
                         if det_b in ('5G21', '5G26', '5G700'):
                             band_set.add(det_b)
+                            if p_date:
+                                dates_by_band[det_b].add(p_date)
 
                 wb.close()
             except Exception as e:
@@ -1469,6 +1476,7 @@ class WCLProcessor:
         self.available_dates = sorted(list(date_set))
         self.all_sites = sorted(list(site_set))
         self.available_bands = sorted(list(band_set))
+        self.dates_by_band = {b: sorted(list(ds)) for b, ds in dates_by_band.items()}
 
         twamp_sources_to_check = self.twamp_sources if self.twamp_sources else self.kpi_sources
         self.log(f"Memindai {len(twamp_sources_to_check)} sumber TWAMP...")
@@ -1500,6 +1508,7 @@ class WCLProcessor:
         return {
             "clusters": self.clusters,
             "dates": self.available_dates,
+            "dates_by_band": self.dates_by_band,
             "sites": self.all_sites,
             "twamp_dates": self.twamp_dates_all,
             "bands": self.available_bands
@@ -1643,6 +1652,7 @@ class WCLProcessor:
         site_filter_set = set(str(s).strip() for s in site_filter) if site_filter else None
 
         all_dates  = set()
+        band_dates = defaultdict(set)
         cells_26 = {}
         cells_21 = {}
         cells_700 = {}
@@ -1703,6 +1713,8 @@ class WCLProcessor:
                     cell_s = str(cell or '')
                     sec_val = ISDMatcher.normalize_sector(sector)
                     band = extract_band_from_cell_or_row(cell_s, band_v)
+                    if band in ('5G21', '5G26', '5G700'):
+                        band_dates[band].add(p_date)
                     key = (site_s, sec_val)
 
                     if band == '5G26': cells_26[key] = cell_s
@@ -1737,7 +1749,14 @@ class WCLProcessor:
             except Exception as e:
                 self.log(f"  [Peringatan] Gagal membaca KPI source {idx_src+1}: {e}")
 
-        all_dates = sorted(all_dates)
+        if band_filter == 'nr700_only' and band_dates['5G700']:
+            all_dates = sorted(band_dates['5G700'])
+        elif band_filter == 'nr26_only' and band_dates['5G26']:
+            all_dates = sorted(band_dates['5G26'])
+        elif band_filter == 'nr21_only' and band_dates['5G21']:
+            all_dates = sorted(band_dates['5G21'])
+        else:
+            all_dates = sorted(all_dates)
 
         # Susun daftar baris cell target (kpi_rows & cells_sorted) berdasarkan band_filter
         sort_key = lambda x: (x[0], x[1] if isinstance(x[1], int) else 0)

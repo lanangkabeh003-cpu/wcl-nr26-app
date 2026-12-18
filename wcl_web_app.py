@@ -473,7 +473,7 @@ with st.sidebar:
                         for s in kpi_sources
                     )
                     if '5G700' in bands_found and ('nr700' in src_names or '700' in src_names or '5G26' not in bands_found):
-                        st.session_state.band_mode = 'nr700_baseline_nr21' if '5G21' in bands_found else 'nr700_only'
+                        st.session_state.band_mode = 'nr700_only'
                     elif '5G26' in bands_found:
                         st.session_state.band_mode = 'nr26_baseline_nr21'
                     elif '5G21' in bands_found:
@@ -524,7 +524,7 @@ with c_top1:
     band_opts = {
         "🌟 NR26 Baseline NR21 (Otomatis fallback ke NR21 jika Before belum On-Air)": "nr26_baseline_nr21",
         "🔵 NR26 Only": "nr26_only",
-        "🟠 NR700 Only": "nr700_only",
+        "🟠 NR700 Only (Cellname mengandung 5G7)": "nr700_only",
         "🌟 NR700 Baseline NR21 (Otomatis fallback ke NR21 jika Before belum On-Air)": "nr700_baseline_nr21",
         "🟢 NR21 Only": "nr21_only",
         "🟣 All Bands (NR21 + NR26 + NR700)": "all_bands_separate"
@@ -555,6 +555,15 @@ with c_top2:
         st.caption("ℹ️ Memproses seluruh site dalam cluster terpilih.")
 
 # ── 7. PANEL 2: RENTANG TANGGAL (3 KOLOM) ─────────────────────────────────────
+dates_by_band = meta.get('dates_by_band', {}) if meta else {}
+cur_bm = st.session_state.get('band_mode', 'nr26_baseline_nr21')
+if cur_bm == 'nr700_only' and dates_by_band.get('5G700'):
+    avail_dates = dates_by_band['5G700']
+elif cur_bm == 'nr26_only' and dates_by_band.get('5G26'):
+    avail_dates = dates_by_band['5G26']
+elif cur_bm == 'nr21_only' and dates_by_band.get('5G21'):
+    avail_dates = dates_by_band['5G21']
+
 st.markdown("""
 <div class="gemoy-card">
     <div class="gemoy-card-title">📅 Rentang Tanggal Analisis (3 Kolom)</div>
