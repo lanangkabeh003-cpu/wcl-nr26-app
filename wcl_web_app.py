@@ -351,7 +351,7 @@ st.markdown("""
 <div class="gemoy-header">
     <div>
         <div class="gemoy-title">📡 WCL GEMOY</div>
-        <div class="gemoy-sub">Fast & Accurate 5G NR26 Analytics • Smart ISD Integrator • Master Template Compliant</div>
+        <div class="gemoy-sub">Fast & Accurate 5G Analytics (NR21 • NR26 • NR700) • Smart ISD Integrator • Master Template Compliant</div>
     </div>
     <div class="gemoy-tag">FAST & PRECISE</div>
 </div>
@@ -467,8 +467,20 @@ with st.sidebar:
                     st.session_state.kpi_metadata = meta
                     if meta['clusters']:
                         st.session_state.selected_cluster = meta['clusters'][0]
+                    bands_found = meta.get('bands', [])
+                    src_names = " ".join(
+                        (s if isinstance(s, str) else getattr(s, 'name', '')).lower()
+                        for s in kpi_sources
+                    )
+                    if '5G700' in bands_found and ('nr700' in src_names or '700' in src_names or '5G26' not in bands_found):
+                        st.session_state.band_mode = 'nr700_baseline_nr21' if '5G21' in bands_found else 'nr700_only'
+                    elif '5G26' in bands_found:
+                        st.session_state.band_mode = 'nr26_baseline_nr21'
+                    elif '5G21' in bands_found:
+                        st.session_state.band_mode = 'nr21_only'
                     tw_cnt = len(meta.get('twamp_dates', []))
-                    st.success(f"Ditemukan {len(meta['clusters'])} cluster, {len(meta['sites'])} site, {tw_cnt} tanggal TWAMP.")
+                    band_str = f", Band: {'/'.join(bands_found)}" if bands_found else ""
+                    st.success(f"Ditemukan {len(meta['clusters'])} cluster, {len(meta['sites'])} site, {tw_cnt} tanggal TWAMP{band_str}.")
                 except Exception as e:
                     st.error(f"Gagal memuat: {e}")
 
@@ -512,10 +524,15 @@ with c_top1:
     band_opts = {
         "🌟 NR26 Baseline NR21 (Otomatis fallback ke NR21 jika Before belum On-Air)": "nr26_baseline_nr21",
         "🔵 NR26 Only": "nr26_only",
+        "🟠 NR700 Only": "nr700_only",
+        "🌟 NR700 Baseline NR21 (Otomatis fallback ke NR21 jika Before belum On-Air)": "nr700_baseline_nr21",
         "🟢 NR21 Only": "nr21_only",
-        "🟣 All Bands": "all_bands_separate"
+        "🟣 All Bands (NR21 + NR26 + NR700)": "all_bands_separate"
     }
-    sel_band = st.selectbox("Band Filter:", options=list(band_opts.keys()), index=0)
+    band_values = list(band_opts.values())
+    cur_band_mode = st.session_state.get('band_mode', 'nr26_baseline_nr21')
+    def_band_idx = band_values.index(cur_band_mode) if cur_band_mode in band_values else 0
+    sel_band = st.selectbox("Band Filter:", options=list(band_opts.keys()), index=def_band_idx)
     st.session_state.band_mode = band_opts[sel_band]
 
 with c_top2:
@@ -573,17 +590,17 @@ else:
         a_mode = st.selectbox("Preset AFTER:", ["Auto Last 3 Days", "Custom Date Range", "Checklist Tanggal"], key="am_k")
         rem_dates = [d for d in avail_dates if d not in bef_dates_final]
         if a_mode == "Auto Last 3 Days":
-            aft_dates_final = rem_dates[:3] if rem_dates else avail_dates[-3:]
+            aft_dates_final = rem_dates[-3:] if rem_dates else avail_dates[-3:]
         elif a_mode == "Custom Date Range":
             ca1, ca2 = st.columns(2)
-            def_as = rem_dates[0] if rem_dates else d_max
-            def_ae = rem_dates[min(2, len(rem_dates)-1)] if rem_dates else d_max
+            def_as = rem_dates[-3] if len(rem_dates) >= 3 else (rem_dates[0] if rem_dates else d_max)
+            def_ae = rem_dates[-1] if rem_dates else d_max
             with ca1: a_start = st.date_input("Mulai:", value=def_as, min_value=d_min, max_value=d_max, key="as_k")
             with ca2: a_end = st.date_input("Sampai:", value=def_ae, min_value=d_min, max_value=d_max, key="ae_k")
             if a_start > a_end: a_start, a_end = a_end, a_start
             aft_dates_final = [d for d in avail_dates if a_start <= d <= a_end]
         else:
-            aft_dates_final = st.multiselect("Pilih:", options=avail_dates, default=rem_dates[:min(3, len(rem_dates))] if rem_dates else [], key="ack_k")
+            aft_dates_final = st.multiselect("Pilih:", options=avail_dates, default=rem_dates[-min(3, len(rem_dates)):] if rem_dates else [], key="ack_k")
         st.caption(f"Terpilih ({len(aft_dates_final)} hari): `{[d.strftime('%d-%b') for d in aft_dates_final]}`")
 
     with dt3:
@@ -704,7 +721,8 @@ if btn_run:
             p_bar.progress(pct)
             p_status.markdown(f"⏱️ **{elapsed_sec}s** — {msg}")
 
-        out_fname = f"WCL NR26 {target_cluster}_GEMOY.xlsx"
+        band_tag = "NR700" if st.session_state.band_mode in ('nr700_only', 'nr700_baseline_nr21') else ("NR21" if st.session_state.band_mode == 'nr21_only' else ("5G" if st.session_state.band_mode == 'all_bands_separate' else "NR26"))
+        out_fname = f"WCL {band_tag} {target_cluster}_GEMOY.xlsx"
         out_fpath = os.path.join(save_folder, out_fname) if (save_folder and os.path.exists(save_folder)) else None
 
         try:
@@ -747,7 +765,8 @@ if res_data and res_data.get('bytes'):
     dl1, dl2 = st.columns([1.5, 1.5])
     
     with dl1:
-        dl_name = f"WCL NR26 {target_cluster}_GEMOY.xlsx"
+        band_tag_dl = "NR700" if st.session_state.band_mode in ('nr700_only', 'nr700_baseline_nr21') else ("NR21" if st.session_state.band_mode == 'nr21_only' else ("5G" if st.session_state.band_mode == 'all_bands_separate' else "NR26"))
+        dl_name = f"WCL {band_tag_dl} {target_cluster}_GEMOY.xlsx"
         st.download_button(
             label=f"📥 Download Excel: {dl_name}",
             data=res_data['bytes'],

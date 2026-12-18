@@ -523,9 +523,16 @@ def find_twamp_sheet(wb):
             row_str = " ".join(str(c).lower() for c in first_row if c is not None)
             if any(k in row_str for k in ['dl_dmax_delay', 'dl_jmax_jiter', 'dl_lostperc_plr', 'delay', 'jitter', 'plr', 'moentity']):
                 return ws
-    # 3. If only 1 sheet exists
+    # 3. If only 1 sheet exists and looks like TWAMP (not a 5G KPI sheet)
     if len(wb.sheetnames) == 1:
-        return wb.active
+        ws = wb.active
+        if 'twamp' in str(ws.title).strip().lower():
+            return ws
+        first_row = next(ws.iter_rows(values_only=True), None)
+        if first_row:
+            row_str = " ".join(str(c).lower() for c in first_row if c is not None)
+            if any(k in row_str for k in ['dl_dmax_delay', 'dl_jmax_jiter', 'dl_lostperc_plr', 'delay', 'jitter', 'plr']):
+                return ws
     return None
 
 def find_header_index(headers_lower, candidate_list):
@@ -535,7 +542,10 @@ def find_header_index(headers_lower, candidate_list):
             return headers_lower[cand_low]
     for cand in candidate_list:
         cand_low = cand.strip().lower()
+        wants_part = any(k in cand_low for k in ('nom', 'num', 'denom', 'den'))
         for h, idx in headers_lower.items():
+            if not wants_part and any(h.endswith(s) or f'_{s}_' in h or f'_{s}' in h for s in ('nom', 'num', 'denom', 'den')):
+                continue
             if cand_low in h:
                 return idx
     return None
@@ -543,10 +553,15 @@ def find_header_index(headers_lower, candidate_list):
 def extract_band_from_cell_or_row(cell_str, band_col_val=None):
     c = str(cell_str or '').upper()
     b = str(band_col_val or '').upper()
-    if '5G26' in c or '2600' in b or '5G26' in b:
+    if '5G26' in c or 'NR26' in c or '2600' in b or '5G26' in b or 'NR26' in b:
         return '5G26'
-    if '5G21' in c or '2100' in b or '5G21' in b:
+    if '5G21' in c or 'NR21' in c or '2100' in b or '5G21' in b or 'NR21' in b:
         return '5G21'
+    if (
+        '5G700' in c or '5G07' in c or '_5G7' in c or '5G7_' in c or 'NR700' in c or 'N28' in c
+        or '700' in b or '5G7' in b or 'NR700' in b or 'N28' in b
+    ):
+        return '5G700'
     return 'OTHER'
 
 def add_cf_text(ws, col_letter, r1, r2, search_text, fill_color='FFFF00'):
@@ -786,21 +801,35 @@ def validate_template_compliance(wb, reference_template_path=None):
 # SMART RCA ENGINE
 # ══════════════════════════════════════════════════════════════════════════════
 def generate_smart_rca(raw, raw_ta, wcl_dates, post_dates, isd_matcher, cells_sorted, cells_info,
-                       tw_delay=None, tw_jitter=None, tw_plr=None, band_filter='nr26_baseline_nr21'):
+                       tw_delay=None, tw_jitter=None, tw_plr=None, band_filter='nr26_baseline_nr21',
+                       row_bands=None):
     records = []
     tw_delay = tw_delay or {}
     tw_jitter = tw_jitter or {}
     tw_plr = tw_plr or {}
+    row_bands = row_bands or {}
 
-    def get_avg_kpi(site, sec, dt_list, kpi_name):
+    def resolve_band_for_row(site, sec, cellname):
+        if (site, sec, cellname) in row_bands:
+            return row_bands[(site, sec, cellname)]
+        if band_filter == 'nr21_only':
+            return '5G21'
+        if band_filter in ('nr700_only', 'nr700_baseline_nr21'):
+            return '5G700'
+        if band_filter == 'all_bands_separate':
+            detected = extract_band_from_cell_or_row(cellname)
+            if detected in ('5G21', '5G26', '5G700'):
+                return detected
+        return '5G26'
+
+    def get_avg_kpi(site, sec, dt_list, kpi_name, target_band):
         vals = []
-        target_band = '5G26' if band_filter != 'nr21_only' else '5G21'
         for dt in dt_list:
             cdata = raw[site][sec][target_band].get(dt, {})
             nom = cdata.get(kpi_name + '_nom', [])
             den = cdata.get(kpi_name + '_denom', [])
             v = cdata.get(kpi_name, [])
-            if not nom and not den and not v and band_filter == 'nr26_baseline_nr21':
+            if not nom and not den and not v and band_filter in ('nr26_baseline_nr21', 'nr700_baseline_nr21'):
                 cdata = raw[site][sec]['5G21'].get(dt, {})
                 nom = cdata.get(kpi_name + '_nom', [])
                 den = cdata.get(kpi_name + '_denom', [])
@@ -811,31 +840,39 @@ def generate_smart_rca(raw, raw_ta, wcl_dates, post_dates, isd_matcher, cells_so
                 vals.extend([x for x in v if x is not None])
         return avg(vals)
 
-    for (site, sector) in cells_sorted:
-        cellname = cells_info.get((site, sector), '')
+    band_label_map = {'5G700': 'NR700', '5G26': 'NR26', '5G21': 'NR21'}
+
+    for row_item in cells_sorted:
+        if len(row_item) == 3:
+            site, sector, cellname = row_item
+        else:
+            site, sector = row_item
+            cellname = cells_info.get((site, sector), '')
+        target_band = resolve_band_for_row(site, sector, cellname)
+        ta_band_lbl = band_label_map.get(target_band, 'NR26')
         isd_val = isd_matcher.get_isd(site, sector) if isd_matcher else None
 
-        ta_b = calc_period_ta(raw_ta[site][sector]['5G26'], wcl_dates)
-        ta_a = calc_period_ta(raw_ta[site][sector]['5G26'], post_dates)
-        if ta_a is None:
+        ta_b = calc_period_ta(raw_ta[site][sector][target_band], wcl_dates)
+        ta_a = calc_period_ta(raw_ta[site][sector][target_band], post_dates)
+        if ta_a is None and target_band != '5G21':
             ta_a = calc_period_ta(raw_ta[site][sector]['5G21'], post_dates)
-        if ta_b is None:
+        if ta_b is None and target_band != '5G21':
             ta_b = calc_period_ta(raw_ta[site][sector]['5G21'], wcl_dates)
 
-        thp_b = get_avg_kpi(site, sector, wcl_dates, 'DL USER THP')
-        thp_a = get_avg_kpi(site, sector, post_dates, 'DL USER THP')
+        thp_b = get_avg_kpi(site, sector, wcl_dates, 'DL USER THP', target_band)
+        thp_a = get_avg_kpi(site, sector, post_dates, 'DL USER THP', target_band)
 
-        sgnb_b = get_avg_kpi(site, sector, wcl_dates, 'SgNB Add SR')
-        sgnb_a = get_avg_kpi(site, sector, post_dates, 'SgNB Add SR')
+        sgnb_b = get_avg_kpi(site, sector, wcl_dates, 'SgNB Add SR', target_band)
+        sgnb_a = get_avg_kpi(site, sector, post_dates, 'SgNB Add SR', target_band)
 
-        inter_b = get_avg_kpi(site, sector, wcl_dates, 'Inter Pscell')
-        inter_a = get_avg_kpi(site, sector, post_dates, 'Inter Pscell')
+        inter_b = get_avg_kpi(site, sector, wcl_dates, 'Inter Pscell', target_band)
+        inter_a = get_avg_kpi(site, sector, post_dates, 'Inter Pscell', target_band)
 
-        pp_b = get_avg_kpi(site, sector, wcl_dates, '4G5G Pingpong')
-        pp_a = get_avg_kpi(site, sector, post_dates, '4G5G Pingpong')
+        pp_b = get_avg_kpi(site, sector, wcl_dates, '4G5G Pingpong', target_band)
+        pp_a = get_avg_kpi(site, sector, post_dates, '4G5G Pingpong', target_band)
 
-        drop_b = get_avg_kpi(site, sector, wcl_dates, 'Call Drop')
-        drop_a = get_avg_kpi(site, sector, post_dates, 'Call Drop')
+        drop_b = get_avg_kpi(site, sector, wcl_dates, 'Call Drop', target_band)
+        drop_a = get_avg_kpi(site, sector, post_dates, 'Call Drop', target_band)
 
         cell_issues_count = 0
 
@@ -845,7 +882,7 @@ def generate_smart_rca(raw, raw_ta, wcl_dates, post_dates, isd_matcher, cells_so
             records.append({
                 "Site ID": site,
                 "Cell Name": cellname,
-                "KPI": "Avg TA (NR26)",
+                "KPI": f"Avg TA ({ta_band_lbl})",
                 "Before": f"{round(ta_b)} m" if ta_b else "-",
                 "After": f"{round(ta_a)} m",
                 "Delta": f"{round(delta_ta):+d} m",
@@ -990,7 +1027,7 @@ def generate_smart_rca(raw, raw_ta, wcl_dates, post_dates, isd_matcher, cells_so
 # POWERPOINT EXECUTIVE PRESENTATION GENERATOR
 # ══════════════════════════════════════════════════════════════════════════════
 def generate_powerpoint_presentation(cluster, kpi_summary=None, rca_df=None, twamp_summary=None,
-                                     wcl_dates=None, post_dates=None, output_path=None):
+                                     wcl_dates=None, post_dates=None, output_path=None, band_label="NR26"):
     prs = pptx.Presentation()
     prs.slide_width = Inches(13.333)
     prs.slide_height = Inches(7.5)
@@ -1031,7 +1068,7 @@ def generate_powerpoint_presentation(cluster, kpi_summary=None, rca_df=None, twa
     tf1 = tb1.text_frame
     tf1.word_wrap = True
     p1 = tf1.paragraphs[0]
-    p1.text = "IOH NR26 Analytics Studio"
+    p1.text = f"IOH {band_label} Analytics Studio"
     p1.font.size = Pt(40)
     p1.font.bold = True
     p1.font.color.rgb = RGBColor(255, 255, 255)
@@ -1053,7 +1090,7 @@ def generate_powerpoint_presentation(cluster, kpi_summary=None, rca_df=None, twa
     s2 = prs.slides.add_slide(blank_layout)
     add_bg(s2)
     s2_title = s2.shapes.add_textbox(Inches(1.0), Inches(0.4), Inches(11), Inches(0.8))
-    s2_title.text_frame.paragraphs[0].text = "5G NR26 Cluster KPI Performance Highlights"
+    s2_title.text_frame.paragraphs[0].text = f"5G {band_label} Cluster KPI Performance Highlights"
     s2_title.text_frame.paragraphs[0].font.size = Pt(24)
     s2_title.text_frame.paragraphs[0].font.bold = True
     s2_title.text_frame.paragraphs[0].font.color.rgb = RGBColor(255, 255, 255)
@@ -1084,7 +1121,7 @@ def generate_powerpoint_presentation(cluster, kpi_summary=None, rca_df=None, twa
     tf_mat.word_wrap = True
     p_mat = tf_mat.paragraphs[0]
     p_mat.text = (
-        "• Downlink User Experience: Peningkatan throughput signifikan pasca on-air NR26 di seluruh sektor aktif.\n"
+        f"• Downlink User Experience: Peningkatan throughput signifikan pasca on-air {band_label} di seluruh sektor aktif.\n"
         "• Accessibility & Mobility: SgNB Addition SR dan Inter PSCell SR memenuhi target SLA operator (>98%).\n"
         "• Dual Connectivity Stability: Rasio 4G-5G ping-pong terkendali di bawah threshold toleransi 8%.\n"
         "• Radio Frequency Quality: Rata-rata TA stabil dan selaras dengan persebaran jarak Inter-Site Distance (ISD)."
@@ -1139,8 +1176,8 @@ def generate_powerpoint_presentation(cluster, kpi_summary=None, rca_df=None, twa
     tb_ti.text_frame.word_wrap = True
     p_ti = tb_ti.text_frame.paragraphs[0]
     p_ti.text = (
-        "• Korelasi Transport-to-RAN: Tidak terdeteksi adanya korelasi negatif antara degradasi throughput dengan transmisi.\n"
-        "• Stabilitas Backhaul: Jitter dan Latency berada pada batas optimal, menjamin handover 5G NR26 bebas jitter.\n"
+        f"• Korelasi Transport-to-RAN: Tidak terdeteksi adanya korelasi negatif antara degradasi throughput dengan transmisi.\n"
+        f"• Stabilitas Backhaul: Jitter dan Latency berada pada batas optimal, menjamin handover 5G {band_label} bebas jitter.\n"
         "• Rekomendasi IP Core: Mempertahankan konfigurasi routing dan QoS queue eksisting."
     )
     p_ti.font.size = Pt(13)
@@ -1195,7 +1232,7 @@ def generate_powerpoint_presentation(cluster, kpi_summary=None, rca_df=None, twa
     actions = [
         ("Action 1: Antenna RF Optimization", "Audit tilt elektrik & mekanik pada site yang terdeteksi TA Overshoot terhadap batas ISD cluster.", "Immediate (24-48 Jam)"),
         ("Action 2: Handover Parameter Tuning", "Optimasi threshold event B1/B2 dan time-to-trigger (TTT) untuk meminimalisir ping-pong 4G-5G.", "Week 1"),
-        ("Action 3: Carrier & Power Balancing", "Fine tuning parameter power control PUSCH/PUCCH serta alokasi bandwidth NR26.", "Week 1 - 2"),
+        ("Action 3: Carrier & Power Balancing", f"Fine tuning parameter power control PUSCH/PUCCH serta alokasi bandwidth {band_label}.", "Week 1 - 2"),
         ("Action 4: Post-Optim Routine Monitoring", "Monitoring berkala 7 hari ke depan untuk memastikan kestabilan KPI pasca penyesuaian parameter.", "Ongoing"),
     ]
 
@@ -1220,7 +1257,7 @@ def generate_powerpoint_presentation(cluster, kpi_summary=None, rca_df=None, twa
 # ══════════════════════════════════════════════════════════════════════════════
 # DASHBOARD IMAGE EXPORT GENERATOR
 # ══════════════════════════════════════════════════════════════════════════════
-def generate_dashboard_images(cluster, kpi_trends=None, twamp_trends=None, wcl_dates=None, post_dates=None):
+def generate_dashboard_images(cluster, kpi_trends=None, twamp_trends=None, wcl_dates=None, post_dates=None, band_label="NR26"):
     images_dict = {}
     plt.rcParams['font.family'] = 'sans-serif'
 
@@ -1236,7 +1273,7 @@ def generate_dashboard_images(cluster, kpi_trends=None, twamp_trends=None, wcl_d
     b1 = ax.bar([i - width/2 for i in x], bef_vals, width, label='BEFORE', color='#BDD7EE')
     b2 = ax.bar([i + width/2 for i in x], aft_vals, width, label='AFTER', color='#10B981')
 
-    ax.set_title(f"IOH NR26 KPI Overview - Cluster {cluster}", color='white', fontsize=14, fontweight='bold', pad=15)
+    ax.set_title(f"IOH {band_label} KPI Overview - Cluster {cluster}", color='white', fontsize=14, fontweight='bold', pad=15)
     ax.set_xticks(list(x))
     ax.set_xticklabels(kpis, color='white', fontsize=11)
     ax.tick_params(colors='white')
@@ -1382,6 +1419,7 @@ class WCLProcessor:
         cluster_set = set()
         date_set = set()
         site_set = set()
+        band_set = set()
 
         for src in self.kpi_sources:
             try:
@@ -1396,8 +1434,12 @@ class WCLProcessor:
                 i_cluster = find_header_index(hdrs, ['cluster', 'cluster_name'])
                 i_date    = find_header_index(hdrs, ['date', 'time', 'datetime'])
                 i_site    = find_header_index(hdrs, ['site_id', 'site id', 'site', 'sitename'])
+                i_cellname= find_header_index(hdrs, ['cellname', 'cell_name', 'short name', 'short_name'])
+                i_band    = find_header_index(hdrs, ['band', 'band_name'])
 
-                for row in ws5g.iter_rows(values_only=True):
+                for idx_r, row in enumerate(ws5g.iter_rows(values_only=True)):
+                    if idx_r == 0:
+                        continue
                     cl_val = str(row[i_cluster]).strip() if (i_cluster is not None and row[i_cluster]) else ""
                     if cl_val and cl_val.upper() not in ['CLUSTER', 'CLUSTER_NAME', 'NONE', 'NAN']:
                         cluster_set.add(cl_val)
@@ -1409,6 +1451,12 @@ class WCLProcessor:
                         st_val = str(row[i_site]).strip()
                         if st_val.upper() not in ['SITE_ID', 'SITE', 'SITENAME', 'NONE', 'NAN']:
                             site_set.add(st_val)
+                    if i_cellname is not None or i_band is not None:
+                        c_val = row[i_cellname] if i_cellname is not None else None
+                        b_val = row[i_band] if i_band is not None else None
+                        det_b = extract_band_from_cell_or_row(c_val, b_val)
+                        if det_b in ('5G21', '5G26', '5G700'):
+                            band_set.add(det_b)
 
                 wb.close()
             except Exception as e:
@@ -1420,6 +1468,7 @@ class WCLProcessor:
             self.clusters = sorted(list(cluster_set))
         self.available_dates = sorted(list(date_set))
         self.all_sites = sorted(list(site_set))
+        self.available_bands = sorted(list(band_set))
 
         twamp_sources_to_check = self.twamp_sources if self.twamp_sources else self.kpi_sources
         self.log(f"Memindai {len(twamp_sources_to_check)} sumber TWAMP...")
@@ -1452,7 +1501,8 @@ class WCLProcessor:
             "clusters": self.clusters,
             "dates": self.available_dates,
             "sites": self.all_sites,
-            "twamp_dates": self.twamp_dates_all
+            "twamp_dates": self.twamp_dates_all,
+            "bands": self.available_bands
         }
 
     def _match_cluster_name(self, target_cluster):
@@ -1479,6 +1529,7 @@ class WCLProcessor:
         
         cells_26 = {}
         cells_21 = {}
+        cells_700 = {}
 
         for src in self.kpi_sources:
             try:
@@ -1518,6 +1569,8 @@ class WCLProcessor:
                         cells_26[key] = str(cell or '')
                     elif band == '5G21':
                         cells_21[key] = str(cell or '')
+                    elif band == '5G700':
+                        cells_700[key] = str(cell or '')
 
                 wb.close()
             except Exception as e:
@@ -1525,18 +1578,32 @@ class WCLProcessor:
 
         # Tentukan cell list berdasarkan band_filter
         result = []
+        sort_key = lambda x: (x[0], x[1] if isinstance(x[1], int) else 0)
         if band_filter == 'nr21_only':
-            for k in sorted(cells_21.keys(), key=lambda x: (x[0], x[1] if isinstance(x[1], int) else 0)):
+            for k in sorted(cells_21.keys(), key=sort_key):
                 result.append((k[0], k[1], cells_21[k], '5G21'))
-        elif band_filter == 'all_bands_separate':
-            for k in sorted(cells_21.keys(), key=lambda x: (x[0], x[1] if isinstance(x[1], int) else 0)):
-                result.append((k[0], k[1], cells_21[k], '5G21'))
-            for k in sorted(cells_26.keys(), key=lambda x: (x[0], x[1] if isinstance(x[1], int) else 0)):
+        elif band_filter == 'nr26_only':
+            for k in sorted(cells_26.keys(), key=sort_key):
                 result.append((k[0], k[1], cells_26[k], '5G26'))
+        elif band_filter == 'nr700_only':
+            for k in sorted(cells_700.keys(), key=sort_key):
+                result.append((k[0], k[1], cells_700[k], '5G700'))
+        elif band_filter == 'nr700_baseline_nr21':
+            all_keys = set(cells_700.keys()) | set(cells_21.keys())
+            for k in sorted(all_keys, key=sort_key):
+                c_name = cells_700.get(k) or cells_21.get(k, '')
+                result.append((k[0], k[1], c_name, '5G700' if k in cells_700 else '5G21'))
+        elif band_filter == 'all_bands_separate':
+            for k in sorted(cells_21.keys(), key=sort_key):
+                result.append((k[0], k[1], cells_21[k], '5G21'))
+            for k in sorted(cells_26.keys(), key=sort_key):
+                result.append((k[0], k[1], cells_26[k], '5G26'))
+            for k in sorted(cells_700.keys(), key=sort_key):
+                result.append((k[0], k[1], cells_700[k], '5G700'))
         else:
-            # nr26_only atau nr26_baseline_nr21
+            # nr26_baseline_nr21
             all_keys = set(cells_26.keys()) | set(cells_21.keys())
-            for k in sorted(all_keys, key=lambda x: (x[0], x[1] if isinstance(x[1], int) else 0)):
+            for k in sorted(all_keys, key=sort_key):
                 # Prioritaskan nama cell 5G26
                 c_name = cells_26.get(k) or cells_21.get(k, '')
                 result.append((k[0], k[1], c_name, '5G26' if k in cells_26 else '5G21'))
@@ -1578,6 +1645,7 @@ class WCLProcessor:
         all_dates  = set()
         cells_26 = {}
         cells_21 = {}
+        cells_700 = {}
         
         # raw[site][sector][band][date] = { kpi: [values], kpi_nom: [...], kpi_denom: [...] }
         raw = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: defaultdict(list)))))
@@ -1639,16 +1707,17 @@ class WCLProcessor:
 
                     if band == '5G26': cells_26[key] = cell_s
                     elif band == '5G21': cells_21[key] = cell_s
+                    elif band == '5G700': cells_700[key] = cell_s
 
                     # TA Avg
-                    if band in ('5G21', '5G26') and sec_val is not None:
+                    if band in ('5G21', '5G26', '5G700') and sec_val is not None:
                         ta_v = row[i_ta_avg] if i_ta_avg is not None else None
                         ta_n = row[i_ta_nom] if i_ta_nom is not None else None
                         ta_d = row[i_ta_denom] if i_ta_denom is not None else None
                         raw_ta[site_s][sec_val][band][p_date].append((ta_v, ta_n, ta_d))
 
                     # 9 KPI
-                    if band in ('5G21', '5G26') and sec_val is not None:
+                    if band in ('5G21', '5G26', '5G700') and sec_val is not None:
                         for (sn, *_) in KPI_DEFINITIONS:
                             cols = kpi_map[sn]
                             vi = cols['val']
@@ -1670,24 +1739,54 @@ class WCLProcessor:
 
         all_dates = sorted(all_dates)
 
-        # Susun daftar baris cell target (cells_sorted) berdasarkan band_filter
+        # Susun daftar baris cell target (kpi_rows & cells_sorted) berdasarkan band_filter
+        sort_key = lambda x: (x[0], x[1] if isinstance(x[1], int) else 0)
         cells_info = {}
+        kpi_rows = []   # list of (site, sector, band, cellname)
+        row_bands = {}
+
         if band_filter == 'nr21_only':
-            for k in sorted(cells_21.keys(), key=lambda x: (x[0], x[1] if isinstance(x[1], int) else 0)):
+            for k in sorted(cells_21.keys(), key=sort_key):
                 cells_info[k] = cells_21[k]
+                kpi_rows.append((k[0], k[1], '5G21', cells_21[k]))
+                row_bands[(k[0], k[1], cells_21[k])] = '5G21'
         elif band_filter == 'nr26_only':
-            for k in sorted(cells_26.keys(), key=lambda x: (x[0], x[1] if isinstance(x[1], int) else 0)):
+            for k in sorted(cells_26.keys(), key=sort_key):
                 cells_info[k] = cells_26[k]
+                kpi_rows.append((k[0], k[1], '5G26', cells_26[k]))
+                row_bands[(k[0], k[1], cells_26[k])] = '5G26'
+        elif band_filter == 'nr700_only':
+            for k in sorted(cells_700.keys(), key=sort_key):
+                cells_info[k] = cells_700[k]
+                kpi_rows.append((k[0], k[1], '5G700', cells_700[k]))
+                row_bands[(k[0], k[1], cells_700[k])] = '5G700'
+        elif band_filter == 'nr700_baseline_nr21':
+            all_keys = set(cells_700.keys()) | set(cells_21.keys())
+            for k in sorted(all_keys, key=sort_key):
+                cname = cells_700.get(k) or cells_21.get(k, '')
+                cells_info[k] = cname
+                kpi_rows.append((k[0], k[1], '5G700', cname))
+                row_bands[(k[0], k[1], cname)] = '5G700'
+        elif band_filter == 'all_bands_separate':
+            for b_code, c_dict in (('5G21', cells_21), ('5G26', cells_26), ('5G700', cells_700)):
+                for k in sorted(c_dict.keys(), key=sort_key):
+                    cname = c_dict[k]
+                    cells_info[k] = cname
+                    kpi_rows.append((k[0], k[1], b_code, cname))
+                    row_bands[(k[0], k[1], cname)] = b_code
         else:
-            # nr26_baseline_nr21 atau all
+            # nr26_baseline_nr21
             all_keys = set(cells_26.keys()) | set(cells_21.keys())
-            for k in sorted(all_keys, key=lambda x: (x[0], x[1] if isinstance(x[1], int) else 0)):
-                cells_info[k] = cells_26.get(k) or cells_21.get(k, '')
+            for k in sorted(all_keys, key=sort_key):
+                cname = cells_26.get(k) or cells_21.get(k, '')
+                cells_info[k] = cname
+                kpi_rows.append((k[0], k[1], '5G26', cname))
+                row_bands[(k[0], k[1], cname)] = '5G26'
 
-        cells_sorted = sorted(cells_info.keys(), key=lambda x: (x[0], x[1] if isinstance(x[1], int) else 0))
-        sites_unique = sorted(set(k[0] for k in cells_sorted))
+        cells_sorted = sorted(cells_info.keys(), key=sort_key)
+        sites_unique = sorted(set(k[0] for k in kpi_rows))
 
-        if not cells_sorted:
+        if not kpi_rows:
             raise ValueError(f"Tidak ada cell yang cocok untuk cluster '{matched_cluster}' dengan filter band '{band_filter}'!")
 
         update_progress(40, "Menentukan periode BEFORE, AFTER, dan TWAMP...")
@@ -1696,19 +1795,27 @@ class WCLProcessor:
 
         wcl_dates = custom_bef if custom_bef else (all_dates[:3] if len(all_dates) >= 3 else all_dates)
         rem_dates = [d for d in all_dates if d not in wcl_dates]
-        post_dates = custom_aft if custom_aft else (rem_dates[:3] if len(rem_dates) >= 3 else rem_dates)
+        post_dates = custom_aft if custom_aft else (rem_dates[-3:] if len(rem_dates) >= 3 else rem_dates)
 
         n_wcl = len(wcl_dates)
         n_post = len(post_dates)
 
-        def get_kpi_val_smart(site, sec, dt, sn):
+        def get_kpi_val_smart(site, sec, dt, sn, row_band=None):
             """
-            Mengambil nilai KPI dengan logika fallback:
-            Jika band_filter == 'nr26_baseline_nr21':
-              Cari nilai di '5G26'. Jika tanggal tersebut belum ada 5G26 (misal Before),
+            Mengambil nilai KPI dengan logika band target dan fallback baseline NR21:
+            - nr26_baseline_nr21 / nr700_baseline_nr21:
+              Cari nilai di target band (5G26 / 5G700). Jika tanggal tsb belum on-air,
               ambil nilai baseline dari '5G21'!
             """
-            target_band = '5G26' if band_filter != 'nr21_only' else '5G21'
+            if row_band in ('5G21', '5G26', '5G700'):
+                target_band = row_band
+            elif band_filter == 'nr21_only':
+                target_band = '5G21'
+            elif band_filter in ('nr700_only', 'nr700_baseline_nr21'):
+                target_band = '5G700'
+            else:
+                target_band = '5G26'
+
             cell_data = raw[site][sec][target_band].get(dt, {})
 
             # Cek apakah ada data di target_band
@@ -1716,7 +1823,7 @@ class WCLProcessor:
             den = cell_data.get(sn + '_denom', [])
             val = cell_data.get(sn, [])
 
-            if not nom and not den and not val and band_filter == 'nr26_baseline_nr21':
+            if not nom and not den and not val and band_filter in ('nr26_baseline_nr21', 'nr700_baseline_nr21') and target_band != '5G21':
                 # Fallback cerdas ke baseline 5G21!
                 cell_data = raw[site][sec]['5G21'].get(dt, {})
                 nom = cell_data.get(sn + '_nom', [])
@@ -1804,7 +1911,7 @@ class WCLProcessor:
         C_R2=6+n_wcl+n_post
         TOTAL_COLS = C_R2 if n_post > 0 else C_R1
         FIRST_DATA = 3
-        LAST_DATA  = 2 + len(cells_sorted)
+        LAST_DATA  = 2 + len(kpi_rows)
 
         def remark_formula(cond, col_s, col_e, row):
             if cond is None: return None
@@ -1851,9 +1958,8 @@ class WCLProcessor:
             if n_post > 0:
                 wr2(C_R2, 'Remark', fill=ORANGE_FILL)
 
-            for row_idx, (site, sector) in enumerate(cells_sorted):
+            for row_idx, (site, sector, row_band, cellname) in enumerate(kpi_rows):
                 nr = 3 + row_idx
-                cellname = cells_info.get((site, sector), '')
 
                 def wd(col, val, bold=False, fill=NO_FILL, numfmt=None):
                     c = ws.cell(nr, col)
@@ -1867,7 +1973,7 @@ class WCLProcessor:
                 wd(C_CN, cellname)
 
                 for i, dt in enumerate(wcl_dates):
-                    v = get_kpi_val_smart(site, sector, dt, sheet_name)
+                    v = get_kpi_val_smart(site, sector, dt, sheet_name, row_band=row_band)
                     wd(C_WS+i, v, numfmt=num_fmt, fill=BLUE_FILL)
 
                 f1 = remark_formula(cond, C_WS, C_WE, nr)
@@ -1875,7 +1981,7 @@ class WCLProcessor:
                 c.value=f1; c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER; c.alignment=center()
 
                 for i, dt in enumerate(post_dates):
-                    v = get_kpi_val_smart(site, sector, dt, sheet_name)
+                    v = get_kpi_val_smart(site, sector, dt, sheet_name, row_band=row_band)
                     wd(C_PS+i, v, numfmt=num_fmt, fill=GREEN_FILL)
 
                 if n_post > 0:
@@ -1998,125 +2104,216 @@ class WCLProcessor:
 
         bef_label = period_label('BEFORE', wcl_dates)
         aft_label = period_label('AFTER',  post_dates)
+        LAST_DATA_TA = 2 + len(cells_sorted)
 
-        C_CLUSTER   = 1;  C_SITE     = 2;  C_SECTOR   = 3
-        C_BEF_NR21  = 4;  C_BEF_NR26 = 5;  C_BEF_ISD  = 6;  C_BEF_RATIO = 7;  C_BEF_REM = 8
-        C_AFT_NR21  = 9;  C_AFT_NR26 = 10; C_AFT_ISD  = 11; C_AFT_RATIO = 12; C_AFT_REM = 13
+        has_both_26_700 = (band_filter == 'all_bands_separate' and len(cells_26) > 0 and len(cells_700) > 0)
+        is_nr700_ta = (band_filter in ('nr700_only', 'nr700_baseline_nr21')) or (band_filter == 'all_bands_separate' and len(cells_700) > 0 and len(cells_26) == 0)
 
         def wr1_ta(col, val, fill=NO_FILL, align=None):
             c = ws_ta.cell(1, col)
             c.value=val; c.font=hdr_font(11,True)
             c.fill=fill; c.border=BORDER; c.alignment=align or center()
 
-        wr1_ta(C_CLUSTER, 'CLUSTER', align=left_va())
-        ws_ta.cell(1, C_SITE).border   = BORDER
-        ws_ta.cell(1, C_SECTOR).border = BORDER
-
-        wr1_ta(C_BEF_NR21, bef_label, fill=BLUE_FILL)
-        ws_ta.merge_cells(start_row=1, start_column=C_BEF_NR21, end_row=1, end_column=C_BEF_REM)
-        for col in range(C_BEF_NR21+1, C_BEF_REM+1):
-            ws_ta.cell(1, col).fill   = BLUE_FILL
-            ws_ta.cell(1, col).border = BORDER
-            ws_ta.cell(1, col).font   = hdr_font(11, True)
-
-        wr1_ta(C_AFT_NR21, aft_label, fill=GREEN_FILL)
-        ws_ta.merge_cells(start_row=1, start_column=C_AFT_NR21, end_row=1, end_column=C_AFT_REM)
-        for col in range(C_AFT_NR21+1, C_AFT_REM+1):
-            ws_ta.cell(1, col).fill   = GREEN_FILL
-            ws_ta.cell(1, col).border = BORDER
-            ws_ta.cell(1, col).font   = hdr_font(11, True)
-
         def wr2_ta(col, val, fill=NO_FILL):
             c = ws_ta.cell(2, col)
             c.value=val; c.font=hdr_font(11,True)
             c.fill=fill; c.border=BORDER; c.alignment=center(wrap=True)
 
-        wr2_ta(C_CLUSTER,   'CLUSTER')
-        wr2_ta(C_SITE,      'Site Name')
-        wr2_ta(C_SECTOR,    'Sector')
-
-        wr2_ta(C_BEF_NR21,  '5G TA (NR21)',             fill=BLUE_FILL)
-        wr2_ta(C_BEF_NR26,  '5G TA (NR26)',             fill=BLUE_FILL)
-        wr2_ta(C_BEF_ISD,   'ISD m',                    fill=BLUE_FILL)
-        wr2_ta(C_BEF_RATIO, 'Ratio TA NR26',            fill=ORANGE_FILL)
-        wr2_ta(C_BEF_REM,   'Final Remark NR26 to ISD', fill=ORANGE_FILL)
-
-        wr2_ta(C_AFT_NR21,  '5G TA (NR21)',             fill=GREEN_FILL)
-        wr2_ta(C_AFT_NR26,  '5G TA (NR26)',             fill=GREEN_FILL)
-        wr2_ta(C_AFT_ISD,   'ISD m',                    fill=GREEN_FILL)
-        wr2_ta(C_AFT_RATIO, 'Ratio TA NR26',            fill=ORANGE_FILL)
-        wr2_ta(C_AFT_REM,   'Final Remark NR26 to ISD', fill=ORANGE_FILL)
+        C_CLUSTER = 1; C_SITE = 2; C_SECTOR = 3
+        wr1_ta(C_CLUSTER, 'CLUSTER', align=left_va())
+        ws_ta.cell(1, C_SITE).border   = BORDER
+        ws_ta.cell(1, C_SECTOR).border = BORDER
+        wr2_ta(C_CLUSTER, 'CLUSTER')
+        wr2_ta(C_SITE,    'Site Name')
+        wr2_ta(C_SECTOR,  'Sector')
 
         isd_matched_count = 0
-        for row_idx, (site, sector) in enumerate(cells_sorted):
-            nr = 3 + row_idx
 
-            def wd_ta(col, val, bold=False, fill=NO_FILL, numfmt=None):
-                c = ws_ta.cell(nr, col)
-                c.value=val; c.font=data_font(bold=bold)
-                c.fill=fill; c.border=BORDER; c.alignment=center()
-                if numfmt: c.number_format=numfmt
+        if has_both_26_700:
+            C_BEF_NR21 = 4; C_BEF_NR26 = 5; C_BEF_NR700 = 6; C_BEF_ISD = 7; C_BEF_RATIO = 8; C_BEF_REM = 9
+            C_AFT_NR21 = 10; C_AFT_NR26 = 11; C_AFT_NR700 = 12; C_AFT_ISD = 13; C_AFT_RATIO = 14; C_AFT_REM = 15
 
-            wd_ta(C_CLUSTER, matched_cluster, bold=True)
-            wd_ta(C_SITE,    site, bold=True)
-            wd_ta(C_SECTOR,  sector)
+            wr1_ta(C_BEF_NR21, bef_label, fill=BLUE_FILL)
+            ws_ta.merge_cells(start_row=1, start_column=C_BEF_NR21, end_row=1, end_column=C_BEF_REM)
+            for col in range(C_BEF_NR21+1, C_BEF_REM+1):
+                ws_ta.cell(1, col).fill = BLUE_FILL; ws_ta.cell(1, col).border = BORDER; ws_ta.cell(1, col).font = hdr_font(11, True)
 
-            ta21_b = calc_period_ta(raw_ta[site][sector]['5G21'], wcl_dates)
-            ta26_b = calc_period_ta(raw_ta[site][sector]['5G26'], wcl_dates)
+            wr1_ta(C_AFT_NR21, aft_label, fill=GREEN_FILL)
+            ws_ta.merge_cells(start_row=1, start_column=C_AFT_NR21, end_row=1, end_column=C_AFT_REM)
+            for col in range(C_AFT_NR21+1, C_AFT_REM+1):
+                ws_ta.cell(1, col).fill = GREEN_FILL; ws_ta.cell(1, col).border = BORDER; ws_ta.cell(1, col).font = hdr_font(11, True)
 
-            isd_val = self.isd_matcher.get_isd(site, sector)
-            if isd_val is not None:
-                isd_matched_count += 1
+            wr2_ta(C_BEF_NR21,  '5G TA (NR21)',            fill=BLUE_FILL)
+            wr2_ta(C_BEF_NR26,  '5G TA (NR26)',            fill=BLUE_FILL)
+            wr2_ta(C_BEF_NR700, '5G TA (NR700)',           fill=BLUE_FILL)
+            wr2_ta(C_BEF_ISD,   'ISD m',                   fill=BLUE_FILL)
+            wr2_ta(C_BEF_RATIO, 'Ratio TA',                fill=ORANGE_FILL)
+            wr2_ta(C_BEF_REM,   'Final Remark to ISD',     fill=ORANGE_FILL)
 
-            wd_ta(C_BEF_NR21, ta21_b, numfmt='0', fill=BLUE_FILL)
-            wd_ta(C_BEF_NR26, ta26_b, numfmt='0', fill=BLUE_FILL)
-            wd_ta(C_BEF_ISD,  isd_val, numfmt='0', fill=BLUE_FILL)
+            wr2_ta(C_AFT_NR21,  '5G TA (NR21)',            fill=GREEN_FILL)
+            wr2_ta(C_AFT_NR26,  '5G TA (NR26)',            fill=GREEN_FILL)
+            wr2_ta(C_AFT_NR700, '5G TA (NR700)',           fill=GREEN_FILL)
+            wr2_ta(C_AFT_ISD,   'ISD m',                   fill=GREEN_FILL)
+            wr2_ta(C_AFT_RATIO, 'Ratio TA',                fill=ORANGE_FILL)
+            wr2_ta(C_AFT_REM,   'Final Remark to ISD',     fill=ORANGE_FILL)
 
-            e_ltr = get_column_letter(C_BEF_NR26)
-            f_ltr = get_column_letter(C_BEF_ISD)
-            g_ltr = get_column_letter(C_BEF_RATIO)
-            c = ws_ta.cell(nr, C_BEF_RATIO)
-            c.value = f'={e_ltr}{nr}-{f_ltr}{nr}'
-            c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER
-            c.alignment=center(); c.number_format='0'
+            for row_idx, (site, sector) in enumerate(cells_sorted):
+                nr = 3 + row_idx
+                def wd_ta(col, val, bold=False, fill=NO_FILL, numfmt=None):
+                    c = ws_ta.cell(nr, col)
+                    c.value=val; c.font=data_font(bold=bold)
+                    c.fill=fill; c.border=BORDER; c.alignment=center()
+                    if numfmt: c.number_format=numfmt
 
-            c = ws_ta.cell(nr, C_BEF_REM)
-            c.value = f'=IF({g_ltr}{nr}>100,"TA NR26 Overshoot","OK")'
-            c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER; c.alignment=center()
+                wd_ta(C_CLUSTER, matched_cluster, bold=True)
+                wd_ta(C_SITE,    site, bold=True)
+                wd_ta(C_SECTOR,  sector)
 
-            ta21_a = calc_period_ta(raw_ta[site][sector]['5G21'], post_dates)
-            ta26_a = calc_period_ta(raw_ta[site][sector]['5G26'], post_dates)
+                ta21_b  = calc_period_ta(raw_ta[site][sector]['5G21'], wcl_dates)
+                ta26_b  = calc_period_ta(raw_ta[site][sector]['5G26'], wcl_dates)
+                ta700_b = calc_period_ta(raw_ta[site][sector]['5G700'], wcl_dates)
+                isd_val = self.isd_matcher.get_isd(site, sector)
+                if isd_val is not None: isd_matched_count += 1
 
-            wd_ta(C_AFT_NR21, ta21_a, numfmt='0', fill=GREEN_FILL)
-            wd_ta(C_AFT_NR26, ta26_a, numfmt='0', fill=GREEN_FILL)
-            wd_ta(C_AFT_ISD,  isd_val, numfmt='0', fill=GREEN_FILL)
+                wd_ta(C_BEF_NR21,  ta21_b,  numfmt='0', fill=BLUE_FILL)
+                wd_ta(C_BEF_NR26,  ta26_b,  numfmt='0', fill=BLUE_FILL)
+                wd_ta(C_BEF_NR700, ta700_b, numfmt='0', fill=BLUE_FILL)
+                wd_ta(C_BEF_ISD,   isd_val, numfmt='0', fill=BLUE_FILL)
 
-            j_ltr = get_column_letter(C_AFT_NR26)
-            k_ltr = get_column_letter(C_AFT_ISD)
-            l_ltr = get_column_letter(C_AFT_RATIO)
-            c = ws_ta.cell(nr, C_AFT_RATIO)
-            c.value = f'={j_ltr}{nr}-{k_ltr}{nr}'
-            c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER
-            c.alignment=center(); c.number_format='0'
+                e_l = get_column_letter(C_BEF_NR26); f_l = get_column_letter(C_BEF_NR700)
+                isd_l = get_column_letter(C_BEF_ISD); rat_l = get_column_letter(C_BEF_RATIO)
+                c = ws_ta.cell(nr, C_BEF_RATIO)
+                c.value = f'=MAX({e_l}{nr},{f_l}{nr})-{isd_l}{nr}'
+                c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER; c.alignment=center(); c.number_format='0'
+                c = ws_ta.cell(nr, C_BEF_REM)
+                c.value = f'=IF({rat_l}{nr}>100,"TA Overshoot","OK")'
+                c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER; c.alignment=center()
 
-            c = ws_ta.cell(nr, C_AFT_REM)
-            c.value = f'=IF({l_ltr}{nr}>100,"TA NR26 Overshoot","OK")'
-            c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER; c.alignment=center()
+                ta21_a  = calc_period_ta(raw_ta[site][sector]['5G21'], post_dates)
+                ta26_a  = calc_period_ta(raw_ta[site][sector]['5G26'], post_dates)
+                ta700_a = calc_period_ta(raw_ta[site][sector]['5G700'], post_dates)
+                wd_ta(C_AFT_NR21,  ta21_a,  numfmt='0', fill=GREEN_FILL)
+                wd_ta(C_AFT_NR26,  ta26_a,  numfmt='0', fill=GREEN_FILL)
+                wd_ta(C_AFT_NR700, ta700_a, numfmt='0', fill=GREEN_FILL)
+                wd_ta(C_AFT_ISD,   isd_val, numfmt='0', fill=GREEN_FILL)
 
-        add_cf_text(ws_ta, get_column_letter(C_BEF_REM), FIRST_DATA, LAST_DATA, 'Overshoot')
-        add_cf_text(ws_ta, get_column_letter(C_AFT_REM), FIRST_DATA, LAST_DATA, 'Overshoot')
+                k_l = get_column_letter(C_AFT_NR26); l_l = get_column_letter(C_AFT_NR700)
+                isd_a_l = get_column_letter(C_AFT_ISD); rat_a_l = get_column_letter(C_AFT_RATIO)
+                c = ws_ta.cell(nr, C_AFT_RATIO)
+                c.value = f'=MAX({k_l}{nr},{l_l}{nr})-{isd_a_l}{nr}'
+                c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER; c.alignment=center(); c.number_format='0'
+                c = ws_ta.cell(nr, C_AFT_REM)
+                c.value = f'=IF({rat_a_l}{nr}>100,"TA Overshoot","OK")'
+                c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER; c.alignment=center()
 
-        col_widths_ta = {
-            C_CLUSTER: 30, C_SITE: 13, C_SECTOR: 7,
-            C_BEF_NR21: 13, C_BEF_NR26: 13, C_BEF_ISD: 10, C_BEF_RATIO: 14, C_BEF_REM: 24,
-            C_AFT_NR21: 13, C_AFT_NR26: 13, C_AFT_ISD: 10, C_AFT_RATIO: 14, C_AFT_REM: 26.22,
-        }
+            col_widths_ta = {
+                C_CLUSTER: 30, C_SITE: 13, C_SECTOR: 7,
+                C_BEF_NR21: 13, C_BEF_NR26: 13, C_BEF_NR700: 14, C_BEF_ISD: 10, C_BEF_RATIO: 14, C_BEF_REM: 24,
+                C_AFT_NR21: 13, C_AFT_NR26: 13, C_AFT_NR700: 14, C_AFT_ISD: 10, C_AFT_RATIO: 14, C_AFT_REM: 26.22,
+            }
+        else:
+            sec_ta_band = '5G700' if is_nr700_ta else '5G26'
+            sec_ta_lbl  = 'NR700' if is_nr700_ta else 'NR26'
+
+            C_BEF_NR21  = 4;  C_BEF_SEC = 5;  C_BEF_ISD  = 6;  C_BEF_RATIO = 7;  C_BEF_REM = 8
+            C_AFT_NR21  = 9;  C_AFT_SEC = 10; C_AFT_ISD  = 11; C_AFT_RATIO = 12; C_AFT_REM = 13
+
+            wr1_ta(C_BEF_NR21, bef_label, fill=BLUE_FILL)
+            ws_ta.merge_cells(start_row=1, start_column=C_BEF_NR21, end_row=1, end_column=C_BEF_REM)
+            for col in range(C_BEF_NR21+1, C_BEF_REM+1):
+                ws_ta.cell(1, col).fill   = BLUE_FILL
+                ws_ta.cell(1, col).border = BORDER
+                ws_ta.cell(1, col).font   = hdr_font(11, True)
+
+            wr1_ta(C_AFT_NR21, aft_label, fill=GREEN_FILL)
+            ws_ta.merge_cells(start_row=1, start_column=C_AFT_NR21, end_row=1, end_column=C_AFT_REM)
+            for col in range(C_AFT_NR21+1, C_AFT_REM+1):
+                ws_ta.cell(1, col).fill   = GREEN_FILL
+                ws_ta.cell(1, col).border = BORDER
+                ws_ta.cell(1, col).font   = hdr_font(11, True)
+
+            wr2_ta(C_BEF_NR21,  '5G TA (NR21)',                       fill=BLUE_FILL)
+            wr2_ta(C_BEF_SEC,   f'5G TA ({sec_ta_lbl})',              fill=BLUE_FILL)
+            wr2_ta(C_BEF_ISD,   'ISD m',                              fill=BLUE_FILL)
+            wr2_ta(C_BEF_RATIO, f'Ratio TA {sec_ta_lbl}',             fill=ORANGE_FILL)
+            wr2_ta(C_BEF_REM,   f'Final Remark {sec_ta_lbl} to ISD',  fill=ORANGE_FILL)
+
+            wr2_ta(C_AFT_NR21,  '5G TA (NR21)',                       fill=GREEN_FILL)
+            wr2_ta(C_AFT_SEC,   f'5G TA ({sec_ta_lbl})',              fill=GREEN_FILL)
+            wr2_ta(C_AFT_ISD,   'ISD m',                              fill=GREEN_FILL)
+            wr2_ta(C_AFT_RATIO, f'Ratio TA {sec_ta_lbl}',             fill=ORANGE_FILL)
+            wr2_ta(C_AFT_REM,   f'Final Remark {sec_ta_lbl} to ISD',  fill=ORANGE_FILL)
+
+            for row_idx, (site, sector) in enumerate(cells_sorted):
+                nr = 3 + row_idx
+
+                def wd_ta(col, val, bold=False, fill=NO_FILL, numfmt=None):
+                    c = ws_ta.cell(nr, col)
+                    c.value=val; c.font=data_font(bold=bold)
+                    c.fill=fill; c.border=BORDER; c.alignment=center()
+                    if numfmt: c.number_format=numfmt
+
+                wd_ta(C_CLUSTER, matched_cluster, bold=True)
+                wd_ta(C_SITE,    site, bold=True)
+                wd_ta(C_SECTOR,  sector)
+
+                ta21_b  = calc_period_ta(raw_ta[site][sector]['5G21'], wcl_dates)
+                tasec_b = calc_period_ta(raw_ta[site][sector][sec_ta_band], wcl_dates)
+
+                isd_val = self.isd_matcher.get_isd(site, sector)
+                if isd_val is not None:
+                    isd_matched_count += 1
+
+                wd_ta(C_BEF_NR21, ta21_b,  numfmt='0', fill=BLUE_FILL)
+                wd_ta(C_BEF_SEC,  tasec_b, numfmt='0', fill=BLUE_FILL)
+                wd_ta(C_BEF_ISD,  isd_val, numfmt='0', fill=BLUE_FILL)
+
+                e_ltr = get_column_letter(C_BEF_SEC)
+                f_ltr = get_column_letter(C_BEF_ISD)
+                g_ltr = get_column_letter(C_BEF_RATIO)
+                c = ws_ta.cell(nr, C_BEF_RATIO)
+                c.value = f'={e_ltr}{nr}-{f_ltr}{nr}'
+                c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER
+                c.alignment=center(); c.number_format='0'
+
+                c = ws_ta.cell(nr, C_BEF_REM)
+                c.value = f'=IF({g_ltr}{nr}>100,"TA {sec_ta_lbl} Overshoot","OK")'
+                c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER; c.alignment=center()
+
+                ta21_a  = calc_period_ta(raw_ta[site][sector]['5G21'], post_dates)
+                tasec_a = calc_period_ta(raw_ta[site][sector][sec_ta_band], post_dates)
+
+                wd_ta(C_AFT_NR21, ta21_a,  numfmt='0', fill=GREEN_FILL)
+                wd_ta(C_AFT_SEC,  tasec_a, numfmt='0', fill=GREEN_FILL)
+                wd_ta(C_AFT_ISD,  isd_val, numfmt='0', fill=GREEN_FILL)
+
+                j_ltr = get_column_letter(C_AFT_SEC)
+                k_ltr = get_column_letter(C_AFT_ISD)
+                l_ltr = get_column_letter(C_AFT_RATIO)
+                c = ws_ta.cell(nr, C_AFT_RATIO)
+                c.value = f'={j_ltr}{nr}-{k_ltr}{nr}'
+                c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER
+                c.alignment=center(); c.number_format='0'
+
+                c = ws_ta.cell(nr, C_AFT_REM)
+                c.value = f'=IF({l_ltr}{nr}>100,"TA {sec_ta_lbl} Overshoot","OK")'
+                c.font=data_font(); c.fill=ORANGE_FILL; c.border=BORDER; c.alignment=center()
+
+            col_widths_ta = {
+                C_CLUSTER: 30, C_SITE: 13, C_SECTOR: 7,
+                C_BEF_NR21: 13, C_BEF_SEC: 13, C_BEF_ISD: 10, C_BEF_RATIO: 14, C_BEF_REM: 24,
+                C_AFT_NR21: 13, C_AFT_SEC: 13, C_AFT_ISD: 10, C_AFT_RATIO: 14, C_AFT_REM: 26.22,
+            }
+
+        add_cf_text(ws_ta, get_column_letter(C_BEF_REM), FIRST_DATA, LAST_DATA_TA, 'Overshoot')
+        add_cf_text(ws_ta, get_column_letter(C_AFT_REM), FIRST_DATA, LAST_DATA_TA, 'Overshoot')
+
         for col, w in col_widths_ta.items():
             ws_ta.column_dimensions[get_column_letter(col)].width = w
 
         ws_ta.row_dimensions[1].height = 22.05
         ws_ta.row_dimensions[2].height = 34.95
-        for r in range(3, LAST_DATA+1): ws_ta.row_dimensions[r].height = 16.05
+        for r in range(3, LAST_DATA_TA+1): ws_ta.row_dimensions[r].height = 16.05
         ws_ta.freeze_panes = None
 
         for sh in wb_out.worksheets:
@@ -2130,27 +2327,39 @@ class WCLProcessor:
 
         # ── RUN SMART RCA GENERATOR ──
         update_progress(94, "Menjalankan Smart RCA Diagnostic Engine...")
+        rca_cells = [(r[0], r[1], r[3]) for r in kpi_rows]
         rca_df = generate_smart_rca(
             raw=raw,
             raw_ta=raw_ta,
             wcl_dates=wcl_dates,
             post_dates=post_dates,
             isd_matcher=self.isd_matcher,
-            cells_sorted=cells_sorted,
+            cells_sorted=rca_cells,
             cells_info=cells_info,
             tw_delay=tw_delay,
             tw_jitter=tw_jitter,
             tw_plr=tw_plr,
-            band_filter=band_filter
+            band_filter=band_filter,
+            row_bands=row_bands
         )
 
         # ── GENERATE EXECUTIVE POWERPOINT PRESENTATION (.PPTX) ──
+        if band_filter in ('nr700_only', 'nr700_baseline_nr21'):
+            band_lbl_out = "NR700"
+        elif band_filter == 'nr21_only':
+            band_lbl_out = "NR21"
+        elif band_filter == 'all_bands_separate':
+            band_lbl_out = "5G NR"
+        else:
+            band_lbl_out = "NR26"
+
         update_progress(96, "Menghasilkan presentasi eksekutif PowerPoint (.pptx)...")
         pptx_bytes = generate_powerpoint_presentation(
             cluster=matched_cluster,
             rca_df=rca_df,
             wcl_dates=wcl_dates,
-            post_dates=post_dates
+            post_dates=post_dates,
+            band_label=band_lbl_out
         )
 
         # ── GENERATE DASHBOARD CHARTS (PNG / JPG) ──
@@ -2158,7 +2367,8 @@ class WCLProcessor:
         chart_images = generate_dashboard_images(
             cluster=matched_cluster,
             wcl_dates=wcl_dates,
-            post_dates=post_dates
+            post_dates=post_dates,
+            band_label=band_lbl_out
         )
 
         update_progress(98, "Menyimpan output report...")
@@ -2180,7 +2390,7 @@ class WCLProcessor:
             except Exception as e:
                 self.log(f"Warning saving pptx: {e}")
 
-        update_progress(100, f"Selesai! Berhasil membuat {len(wb_out.sheetnames)} sheet, {len(cells_sorted)} cells ({isd_matched_count}/{len(cells_sorted)} ISD cocok). Template Compliance: {validation_res['compliance_rate']}%.")
+        update_progress(100, f"Selesai! Berhasil membuat {len(wb_out.sheetnames)} sheet, {len(kpi_rows)} cells ({isd_matched_count}/{len(cells_sorted)} ISD cocok). Template Compliance: {validation_res['compliance_rate']}%.")
 
         return {
             "workbook": wb_out,
@@ -2189,7 +2399,7 @@ class WCLProcessor:
             "images": chart_images,
             "rca_df": rca_df,
             "validation": validation_res,
-            "total_cells": len(cells_sorted),
+            "total_cells": len(kpi_rows),
             "isd_matched": isd_matched_count,
             "sheets": wb_out.sheetnames,
             "cluster": matched_cluster,
