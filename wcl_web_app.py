@@ -9,10 +9,12 @@ Versi: Ringkas, Cepat, Tepat & Presisi Master Template
 import os
 import io
 import datetime
+import importlib
 import pandas as pd
 import streamlit as st
 
 import wcl_processor
+importlib.reload(wcl_processor)
 from wcl_processor import (
     WCLProcessor,
     ISDMatcher,
@@ -20,6 +22,16 @@ from wcl_processor import (
     validate_template_compliance,
     DEFAULT_MASTER_TEMPLATE
 )
+
+BAND_OPTS = {
+    "🌟 NR26 Baseline NR21 (Otomatis fallback ke NR21 jika Before belum On-Air)": "nr26_baseline_nr21",
+    "🔵 NR26 Only": "nr26_only",
+    "🟠 NR700 Only (Band 5G700 / Cellname mengandung 5G7)": "nr700_only",
+    "🌟 NR700 Baseline NR21 (Otomatis fallback ke NR21 jika Before belum On-Air)": "nr700_baseline_nr21",
+    "🟢 NR21 Only": "nr21_only",
+    "🟣 All Bands (NR21 + NR26 + NR700)": "all_bands_separate"
+}
+BAND_MODE_TO_LABEL = {v: k for k, v in BAND_OPTS.items()}
 
 # ── 1. KONFIGURASI HALAMAN ────────────────────────────────────────────────────
 st.set_page_config(
@@ -465,6 +477,7 @@ with st.sidebar:
                     meta = proc.inspect_sources()
                     st.session_state.kpi_processor = proc
                     st.session_state.kpi_metadata = meta
+                    st.session_state.generated_report = None
                     if meta['clusters']:
                         st.session_state.selected_cluster = meta['clusters'][0]
                     bands_found = meta.get('bands', [])
@@ -478,6 +491,7 @@ with st.sidebar:
                         st.session_state.band_mode = 'nr26_baseline_nr21'
                     elif '5G21' in bands_found:
                         st.session_state.band_mode = 'nr21_only'
+                    st.session_state.band_select_widget = BAND_MODE_TO_LABEL.get(st.session_state.band_mode, list(BAND_OPTS.keys())[0])
                     tw_cnt = len(meta.get('twamp_dates', []))
                     band_str = f", Band: {'/'.join(bands_found)}" if bands_found else ""
                     st.success(f"Ditemukan {len(meta['clusters'])} cluster, {len(meta['sites'])} site, {tw_cnt} tanggal TWAMP{band_str}.")
@@ -521,19 +535,14 @@ with c_top1:
         st.session_state.selected_cluster = sel_cluster
         st.caption("ℹ️ *Mode Site ID Active (Kolom Cluster tidak ada di raw KPI)*")
 
-    band_opts = {
-        "🌟 NR26 Baseline NR21 (Otomatis fallback ke NR21 jika Before belum On-Air)": "nr26_baseline_nr21",
-        "🔵 NR26 Only": "nr26_only",
-        "🟠 NR700 Only (Cellname mengandung 5G7)": "nr700_only",
-        "🌟 NR700 Baseline NR21 (Otomatis fallback ke NR21 jika Before belum On-Air)": "nr700_baseline_nr21",
-        "🟢 NR21 Only": "nr21_only",
-        "🟣 All Bands (NR21 + NR26 + NR700)": "all_bands_separate"
-    }
-    band_values = list(band_opts.values())
     cur_band_mode = st.session_state.get('band_mode', 'nr26_baseline_nr21')
-    def_band_idx = band_values.index(cur_band_mode) if cur_band_mode in band_values else 0
-    sel_band = st.selectbox("Band Filter:", options=list(band_opts.keys()), index=def_band_idx)
-    st.session_state.band_mode = band_opts[sel_band]
+    expected_lbl = BAND_MODE_TO_LABEL.get(cur_band_mode, list(BAND_OPTS.keys())[0])
+    if st.session_state.get('band_select_widget') not in BAND_OPTS:
+        st.session_state.band_select_widget = expected_lbl
+    sel_band = st.selectbox("Band Filter:", options=list(BAND_OPTS.keys()), key="band_select_widget")
+    st.session_state.band_mode = BAND_OPTS[sel_band]
+    if st.session_state.band_mode not in getattr(wcl_processor, 'SUPPORTED_BAND_MODES', set()):
+        st.error("⚠️ File `wcl_processor.py` versi lama masih aktif di server! Pastikan `wcl_processor.py` terbaru sudah di-upload/replace ke GitHub atau restart Streamlit.")
 
 with c_top2:
     # ── SITE ID BATCH FILTER (WAJIB) ──

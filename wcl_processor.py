@@ -33,6 +33,14 @@ from PIL import Image
 
 DEFAULT_MASTER_TEMPLATE = r"D:\Project_2025\IOH\OPTIM\5G\NR26\Report\KOTA TANGERANG_01_N04_C\Output\WCL KOTA TANGERANG_01_N04_C-2.xlsx"
 DEFAULT_ISD_PATH = r"D:\Project_2025\IOH\OPTIM\5G\NR26\KPI\1st Tier.xlsx"
+SUPPORTED_BAND_MODES = {
+    'nr26_baseline_nr21',
+    'nr26_only',
+    'nr700_only',
+    'nr700_baseline_nr21',
+    'nr21_only',
+    'all_bands_separate',
+}
 
 def clean_site_batch_input(text):
     """
@@ -553,19 +561,23 @@ def find_header_index(headers_lower, candidate_list):
 def extract_band_from_cell_or_row(cell_str, band_col_val=None):
     c = str(cell_str or '').upper()
     b = str(band_col_val or '').upper()
-    # Prioritaskan deteksi dari Cellname terlebih dahulu (misal mengandung '5G7' untuk NR700)
+    # 1. Prioritas pertama: kolom Band (misal Band == '5G700', '5G2600', '5G2100')
+    if '5G700' in b or '5G7' in b or 'NR700' in b or '700' in b or 'N28' in b:
+        # Pastikan cellname bukan band lain (misal 5G26/5G21) jika cellname tersedia
+        if '5G26' not in c and '5G21' not in c:
+            return '5G700'
+    if '5G26' in b or '2600' in b or 'NR26' in b:
+        if '5G7' not in c and '5G21' not in c:
+            return '5G26'
+    if '5G21' in b or '2100' in b or 'NR21' in b:
+        if '5G7' not in c and '5G26' not in c:
+            return '5G21'
+    # 2. Prioritas kedua: dari Cellname (NR700 wajib mengandung '5G7')
     if '5G7' in c or '5G07' in c or 'NR700' in c or 'N28' in c:
         return '5G700'
     if '5G26' in c or 'NR26' in c:
         return '5G26'
     if '5G21' in c or 'NR21' in c:
-        return '5G21'
-    # Fallback ke kolom Band
-    if '700' in b or '5G7' in b or 'NR700' in b or 'N28' in b:
-        return '5G700'
-    if '2600' in b or '5G26' in b or 'NR26' in b:
-        return '5G26'
-    if '2100' in b or '5G21' in b or 'NR21' in b:
         return '5G21'
     return 'OTHER'
 
@@ -1578,7 +1590,7 @@ class WCLProcessor:
                         cells_26[key] = str(cell or '')
                     elif band == '5G21':
                         cells_21[key] = str(cell or '')
-                    elif band == '5G700':
+                    elif band == '5G700' and ('5G7' in str(cell or '').upper() or not cell):
                         cells_700[key] = str(cell or '')
 
                 wb.close()
@@ -1719,7 +1731,7 @@ class WCLProcessor:
 
                     if band == '5G26': cells_26[key] = cell_s
                     elif band == '5G21': cells_21[key] = cell_s
-                    elif band == '5G700': cells_700[key] = cell_s
+                    elif band == '5G700' and ('5G7' in cell_s.upper() or not cell_s): cells_700[key] = cell_s
 
                     # TA Avg
                     if band in ('5G21', '5G26', '5G700') and sec_val is not None:
