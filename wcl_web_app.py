@@ -9,12 +9,10 @@ Versi: Ringkas, Cepat, Tepat & Presisi Master Template
 import os
 import io
 import datetime
-import importlib
 import pandas as pd
 import streamlit as st
 
 import wcl_processor
-importlib.reload(wcl_processor)
 from wcl_processor import (
     WCLProcessor,
     ISDMatcher,

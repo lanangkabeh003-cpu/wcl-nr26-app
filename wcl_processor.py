@@ -126,6 +126,12 @@ class ISDMatcher:
         return None, None
 
     def load(self, data_source, site_col=None, sector_col=None, isd_col=None, combined_col=None):
+        if isinstance(data_source, ISDMatcher) or (hasattr(data_source, 'get_isd') and hasattr(data_source, 'mapping')):
+            self.mapping = dict(getattr(data_source, 'mapping', {}) or {})
+            self.string_mapping = dict(getattr(data_source, 'string_mapping', {}) or {})
+            self.site_fallback = dict(getattr(data_source, 'site_fallback', {}) or {})
+            self.raw_df = getattr(data_source, 'raw_df', None)
+            return
         if isinstance(data_source, pd.DataFrame):
             df = data_source.copy()
         elif isinstance(data_source, dict):
@@ -1345,7 +1351,7 @@ class WCLProcessor:
         self.twamp_sources = self._normalize_sources(twamp_sources)
         self.log_callback = log_callback or print
 
-        if isinstance(isd_source, ISDMatcher):
+        if isinstance(isd_source, ISDMatcher) or (hasattr(isd_source, 'get_isd') and hasattr(isd_source, 'mapping')):
             self.isd_matcher = isd_source
         elif isd_source is not None:
             self.isd_matcher = ISDMatcher(isd_source)
@@ -1361,7 +1367,7 @@ class WCLProcessor:
         self.twamp_dates_all = []
 
     def set_isd_matcher(self, isd_matcher):
-        if isinstance(isd_matcher, ISDMatcher):
+        if isinstance(isd_matcher, ISDMatcher) or (hasattr(isd_matcher, 'get_isd') and hasattr(isd_matcher, 'mapping')):
             self.isd_matcher = isd_matcher
         elif isd_matcher is not None:
             self.isd_matcher = ISDMatcher(isd_matcher)
